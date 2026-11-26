@@ -543,6 +543,11 @@ console.log("【3】API 核心与 appsyn 上下文");
                     child.parentNode = this;
                     return child;
                 },
+                append(...children) {
+                    children.forEach(child => {
+                        if (typeof child === "object") { this.appendChild(child); }
+                    });
+                },
                 addEventListener(type, fn) { this.handlers[type] = fn; }
             };
         },
@@ -556,6 +561,107 @@ console.log("【3】API 核心与 appsyn 上下文");
         (dragListeners[type] || []).slice().forEach(fn => fn(event));
     }
     const dragWindow = run("js/table.js", { document: dragDocument });
+    {
+        const host = dragDocument.createElement("nav");
+        const requested = [];
+        const rendered = [];
+        let rejectNext = true;
+        let resolveStale;
+        let hold = false;
+        let errors = 0;
+        const flush = () => new Promise(resolve => setImmediate(resolve));
+        const pager = dragWindow.OaonesTable.cursorPager({
+            el: host,
+            load(cursor, context) {
+                requested.push(cursor);
+                if (hold) {
+                    return new Promise(resolve => {
+                        resolveStale = () => resolve({ nextCursor: null, stale: !context.isCurrent() });
+                    });
+                }
+                if (cursor === "second" && rejectNext) {
+                    rejectNext = false;
+                    return Promise.reject(new Error("重试"));
+                }
+                return { nextCursor: cursor === null ? "second" : null };
+            },
+            onData(result, context) { rendered.push([context.page, result.stale]); },
+            onError() { errors++; }
+        });
+        const [previous, nextPage, retry] = host.children[1].children;
+        await pager.reload();
+        check("游标分页首屏由 null 加载，只在返回游标时提供下一页",
+            requested[0] === null && previous.disabled && !nextPage.disabled);
+        nextPage.handlers.click();
+        await flush();
+        check("游标分页失败保留当前页并提供重试", errors === 1 && !retry.hidden && rendered.length === 1);
+        retry.handlers.click();
+        await flush();
+        check("游标重试使用同一游标，末页禁用下一页",
+            requested.slice(1).join(",") === "second,second" && rendered[1][0] === 2 && nextPage.disabled && retry.hidden);
+        previous.handlers.click();
+        await flush();
+        check("游标分页上一页重新使用该页的游标", requested[3] === null && rendered[2][0] === 1);
+        hold = true;
+        const stale = pager.reload();
+        pager.reset();
+        hold = false;
+        await pager.reload();
+        resolveStale();
+        await stale;
+        check("重置后忽略旧的游标分页响应", rendered.length === 4 && rendered[3][0] === 1);
+
+        const sizedHost = dragDocument.createElement("nav");
+        const sizedRequests = [];
+        const sizedPages = [];
+        let finishOldRequest;
+        const sizedPager = dragWindow.OaonesTable.cursorPager({
+            el: sizedHost,
+            pageSizes: [20, 15, 10],
+            load(cursor, context) {
+                sizedRequests.push([cursor, context.pageSize]);
+                if (cursor === "10-more") {
+                    return new Promise(resolve => { finishOldRequest = resolve; });
+                }
+                return { nextCursor: cursor === null ? `${context.pageSize}-more` : null };
+            },
+            onData(result, context) { sizedPages.push(context.page); }
+        });
+        const sizeSelect = sizedHost.children[1].children[0];
+        const sizedNext = sizedHost.children[2].children[1];
+        await sizedPager.reload();
+        check("游标分页显示接口支持的公共档位并从最小档加载",
+            sizeSelect.children.map(option => option.value).join(",") === "10,20" && sizedRequests[0][1] === 10);
+        sizedNext.handlers.click();
+        sizeSelect.value = "20";
+        sizeSelect.handlers.change();
+        await flush();
+        finishOldRequest({ nextCursor: "stale" });
+        await flush();
+        check("切换每页条数回到第一页并忽略旧档位的响应",
+            sizedRequests[2][0] === null && sizedRequests[2][1] === 20 && sizedPages.join(",") === "1,1");
+        sizedNext.handlers.click();
+        await flush();
+        sizedPager.reset();
+        await sizedPager.reload();
+        check("翻页使用新档位的游标，筛选重置时保留每页条数",
+            sizedRequests[3].join(",") === "20-more,20" && sizedPages.join(",") === "1,1,2,1"
+            && sizedRequests[4][0] === null && sizedRequests[4][1] === 20);
+
+        const appendHost = dragDocument.createElement("nav");
+        const appendStates = [];
+        const appendPager = dragWindow.OaonesTable.cursorPager({
+            el: appendHost, append: true,
+            load(cursor) { return { nextCursor: cursor === null ? "tail" : null }; },
+            onData(result, context) { appendStates.push(context.append); }
+        });
+        await appendPager.reload();
+        const more = appendHost.children[0].children[0];
+        check("追加模式仅显示通用加载更多按钮", more.textContent === "加载更多" && !appendHost.hidden);
+        more.handlers.click();
+        await flush();
+        check("追加模式在末页隐藏分页并标记追加结果", appendStates.join(",") === "false,true" && appendHost.hidden);
+    }
     function alignCell(tagName, value, align) {
         return {
             tagName,

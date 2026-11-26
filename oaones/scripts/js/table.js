@@ -16,6 +16,7 @@
  *
  * 对外 API（window.OaonesTable）：
  *   pager({key, el, onChange})        列表分页器（resetIfChanged / apply / render / hide / show）
+ *   cursorPager({el, load, onData})   服务端游标分页器（reset / reload）
  *   syncCheckAll(box, selected, total) 表头三态复选框（selected/total 传“当页”数量）
  *   checkAllTitle(box, what)           表头复选框统一悬浮提示（只作用于当前页）
  *   crossPageBar(table, opt)           表头上方的跨页全选条（复选框 + 文案，勾选即跨页全选）
@@ -220,6 +221,147 @@
                 if (!el) { return; }
                 el.style.display = "";
             }
+        };
+    }
+
+    /**
+     * 服务端游标分页：load(cursor, context) 返回 {nextCursor, ...业务数据} 或 Promise。
+     * 不推算总数或末页；append 模式只提供加载更多。onData 接收成功结果和 {page, append}。
+     * 翻页模式可用 pageSizes 指定支持的每页条数，切换后从第一页加载，条数通过 context.pageSize 传递。
+     * append 模式可通过 autoAdvance() 返回 true 自动续页，失败时仍提供重试。
+     */
+    function cursorPager(opt) {
+        var el = typeof opt.el === "string" ? byId(opt.el) : opt.el;
+        var labels = opt.labels || {};
+        var append = !!opt.append;
+        var pageSizes = append || !opt.pageSizes ? [] : PAGE_SIZES.filter(function (size) {
+            return contains(opt.pageSizes, size);
+        });
+        var pageSize = pageSizes[0];
+        var autoAdvance = opt.autoAdvance || function () { return false; };
+        var cursors = [null];
+        var page = 1;
+        var next = null;
+        var ready = false;
+        var pending = false;
+        var failed = 0;
+        var version = 0;
+        var controls = {};
+
+        el.classList.add("pager");
+        var info;
+        if (!append) {
+            info = document.createElement("span");
+            info.className = "pager-info";
+            info.setAttribute("aria-live", "polite");
+            el.appendChild(info);
+        }
+        if (pageSizes.length) {
+            var sizeLabel = document.createElement("label");
+            sizeLabel.className = "pager-size";
+            var sizeSelect = document.createElement("select");
+            sizeSelect.className = "pager-size-select";
+            pageSizes.forEach(function (size) {
+                var option = document.createElement("option");
+                option.value = option.textContent = String(size);
+                sizeSelect.appendChild(option);
+            });
+            sizeLabel.append("每页", sizeSelect, "条");
+            el.appendChild(sizeLabel);
+            sizeSelect.addEventListener("change", function () {
+                var size = Number(sizeSelect.value);
+                if (!contains(pageSizes, size) || size === pageSize) { return; }
+                pageSize = size;
+                reset();
+                go(1);
+            });
+        }
+        var buttons = document.createElement("span");
+        buttons.className = "pager-btns";
+        el.appendChild(buttons);
+
+        function addButton(key, label, activate) {
+            var button = document.createElement("button");
+            button.type = "button";
+            button.className = "pager-btn";
+            button.textContent = label;
+            button.addEventListener("click", function () {
+                if (!pending && !button.hidden && !button.disabled) { activate(); }
+            });
+            buttons.appendChild(button);
+            controls[key] = button;
+        }
+
+        if (!append) { addButton("prev", "上一页", function () { go(page - 1); }); }
+        addButton("next", append ? (labels.more || "加载更多") : "下一页", function () { go(page + 1); });
+        addButton("retry", labels.retry || "重试加载", function () { go(failed); });
+
+        function render() {
+            var canAdvance = next !== null && !autoAdvance();
+            el.hidden = append ? !failed && !(ready && canAdvance) : !ready && !failed && !(sizeSelect && pending);
+            el.setAttribute("aria-busy", String(pending));
+            if (controls.prev) {
+                info.hidden = !ready;
+                info.textContent = "第 " + page + " 页";
+                controls.prev.hidden = !ready;
+                controls.prev.disabled = pending || page === 1;
+            }
+            controls.next.hidden = !ready || (append && (!canAdvance || !!failed));
+            controls.next.disabled = pending || next === null;
+            controls.retry.hidden = !failed;
+            controls.retry.disabled = pending;
+        }
+
+        async function go(target) {
+            var cursor = target === page + 1 ? next : cursors[target - 1];
+            if (target < 1 || cursor === undefined || (target > 1 && cursor === null)) { return; }
+            var request = ++version;
+            var context = {
+                page: target,
+                pageSize: pageSize,
+                append: append && target > 1,
+                isCurrent: function () { return request === version; }
+            };
+            pending = true;
+            render();
+            if (opt.onLoading) { opt.onLoading(context); }
+            var data;
+            try {
+                data = await opt.load(cursor, context);
+            } catch (error) {
+                if (!context.isCurrent()) { return; }
+                pending = false;
+                failed = target;
+                render();
+                if (opt.onError) { opt.onError(error, context); }
+                return;
+            }
+            if (!context.isCurrent()) { return; }
+            cursors.length = target;
+            cursors[target - 1] = cursor;
+            page = target;
+            next = data.nextCursor == null || data.nextCursor === "" ? null : data.nextCursor;
+            ready = true;
+            failed = 0;
+            pending = false;
+            render();
+            opt.onData(data, context);
+            if (append && next !== null && context.isCurrent() && autoAdvance()) { go(target + 1); }
+        }
+
+        function reset() {
+            version++;
+            cursors = [null];
+            page = 1;
+            next = null;
+            ready = pending = false;
+            failed = 0;
+        }
+
+        render();
+        return {
+            reset: function () { reset(); render(); },
+            reload: function () { return go(append ? 1 : page); }
         };
     }
 
@@ -590,10 +732,10 @@
             }
         }
         scan();
-        if (!global.MutationObserver || alignmentObserver) { return null; }
-        alignmentObserver = new global.MutationObserver(function () {
+        if (!window.MutationObserver || alignmentObserver) { return null; }
+        alignmentObserver = new window.MutationObserver(function () {
             if (alignmentTimer) { return; }
-            alignmentTimer = global.setTimeout(function () {
+            alignmentTimer = window.setTimeout(function () {
                 alignmentTimer = 0;
                 scan();
             }, 0);
@@ -607,6 +749,7 @@
         DEFAULT_PAGE_SIZE: DEFAULT_PAGE_SIZE,
         DEFAULT_LONG_TEXT_LENGTH: DEFAULT_LONG_TEXT_LENGTH,
         pager: pager,
+        cursorPager: cursorPager,
         syncCheckAll: syncCheckAll,
         checkAllTitle: checkAllTitle,
         crossPageBar: crossPageBar,

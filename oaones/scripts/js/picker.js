@@ -17,6 +17,8 @@
  *   modal.js -> tree.js -> picker.js
  * 列表分页可选依赖：
  *   table.js
+ * 单选可通过 singleSelectionViews 启用已选过滤和左右分栏。
+ * 已知候选存在层级时可传 tree: true，groupOnly 行仅在树状视图展示。
  *
  * 用法：
  *   OaonesPicker.open({
@@ -125,6 +127,7 @@
                 detail: text(detailOf(raw || {})),
                 badge: text(badgeOf(raw || {})),
                 selectable: selectable,
+                groupOnly: raw && raw.groupOnly === true,
                 reason: text(reasonOf(raw || {})),
                 count: countOf(raw || {}),
                 explicitPath: typeof pathOf === "function" ? text(pathOf(raw)) : "",
@@ -392,6 +395,7 @@
             unselectAll: text(source.unselectAll, "全不选"),
             loading: text(source.loading, "正在加载…"),
             failed: text(source.failed, "加载失败"),
+            truncated: text(source.truncated),
             retry: text(source.retry, "重新加载"),
             empty: text(source.empty, "没有可选择的项目"),
             emptySearch: text(source.emptySearch, "没有匹配的项目"),
@@ -406,6 +410,7 @@
         options = copyObject(options || {});
         var key = text(options.key, "oa-picker-" + (++sequence));
         var multiple = options.multiple === true;
+        var singleSelectionViews = !multiple && options.singleSelectionViews === true;
         options.multiple = multiple;
         var maxSelected = parseInt(options.maxSelected, 10);
         if (isNaN(maxSelected) || maxSelected < 0) { maxSelected = 0; }
@@ -436,6 +441,7 @@
         var requestSeq = 0;
         var searchTimer = 0;
         var splitDragStop = null;
+        var lastPointerChoice = null;
 
         function context() {
             return {
@@ -474,8 +480,8 @@
                 + "<button type='button' class='view-btn' data-oa-picker-mode='tree' aria-pressed='false'>"
                 + esc(L.tree) + "</button>"
                 + "</div>"
-                + "<div class='view-switch mini oa-picker-display oa-picker-multi-only'"
-                + " role='group' aria-label='多选显示模式'>"
+                + "<div class='view-switch mini oa-picker-display" + (singleSelectionViews ? "" : " oa-picker-multi-only")
+                + "' role='group' aria-label='已选显示方式'>"
                 + "<button type='button' class='view-btn' data-oa-picker-action='selected-only'"
                 + " aria-pressed='false'>" + esc(L.selectedOnly) + "</button>"
                 + "<button type='button' class='view-btn' data-oa-picker-action='split'"
@@ -541,6 +547,14 @@
             refs.selectedCount = modal.querySelector("[data-oa-picker-selected-count]");
             refs.message = modal.querySelector("[data-oa-picker-message]");
             refs.confirm = modal.querySelector("[data-oa-picker-action='confirm']");
+            if (typeof options.mountFilters === "function") {
+                var filters = document.createElement("div");
+                modal.querySelector(".oa-picker-toolbar").before(filters);
+                options.mountFilters(filters, function () {
+                    if (pager) { pager.reset(); }
+                    loadRows();
+                });
+            }
             bind();
             mountPager();
         }
@@ -699,13 +713,19 @@
             }
         }
 
+        function treeAvailable() {
+            return options.tree !== false && (options.tree === true || state.model.hasHierarchy);
+        }
+
         function setMode(modeValue) {
-            state.mode = modeValue === "tree" && state.model.hasHierarchy ? "tree" : "list";
+            state.mode = modeValue === "tree" && treeAvailable() ? "tree" : "list";
             render();
         }
 
         function onContentClick(event) {
             var target = event.target;
+            var previous = lastPointerChoice;
+            lastPointerChoice = null;
             if (!target || !target.closest) { return; }
             var caret = target.closest("[data-oa-picker-expand]");
             if (caret) {
@@ -723,14 +743,23 @@
             }
             var option = target.closest("[data-oa-picker-id]");
             if (option && !option.disabled) {
-                toggleItem(option.getAttribute("data-oa-picker-id"));
+                var optionId = option.getAttribute("data-oa-picker-id");
+                // 首次点击会重绘选项，浏览器可能只给出第二次 click 而不派发 dblclick。
+                if (event.detail === 2 && previous && previous.id === optionId && previous.list === event.currentTarget) {
+                    onDoubleClick(event);
+                    return;
+                }
+                if (event.detail === 1) {
+                    lastPointerChoice = { id: optionId, list: event.currentTarget };
+                }
+                toggleItem(optionId);
             }
         }
 
         function onDoubleClick(event) {
             var option = event.target && event.target.closest
                 ? event.target.closest("[data-oa-picker-id]") : null;
-            if (!option || option.disabled) { return; }
+            if (!modal || !option || option.disabled) { return; }
             event.preventDefault();
             if (selectItem(option.getAttribute("data-oa-picker-id"), true)) {
                 confirm();
@@ -862,7 +891,8 @@
                     var children = (state.model.children[id] || []).filter(function (childId) {
                         return allowed[childId];
                     });
-                    var open = state.expanded[id] === true || !!trim(state.keyword) || selectedRight;
+                    var open = state.expanded[id] === true || !!trim(state.keyword) || selectedRight
+                        || (singleSelectionViews && state.selectedOnly);
                     var depth = Math.max(0, Number(item.depth) || 0);
                     var indent = depth * 18;
                     html += "<div class='oa-picker-tree-row' role='treeitem' aria-level='"
@@ -903,7 +933,9 @@
         }
 
         function listHtml(allowed, selectedRight) {
-            var ids = state.model.order.filter(function (id) { return allowed[id]; });
+            var ids = state.model.order.filter(function (id) {
+                return allowed[id] && !state.model.map[id].groupOnly;
+            });
             if (!selectedRight && pager) {
                 pager.resetIfChanged((state.keyword || "") + "|" + (state.selectedOnly ? "1" : "0"));
                 ids = pager.apply(ids);
@@ -923,13 +955,14 @@
         }
 
         function renderCandidate() {
-            if (state.loading) {
+            var showingSelection = singleSelectionViews && state.selectedOnly;
+            if (state.loading && !showingSelection) {
                 refs.pager.hidden = true;
                 refs.candidate.setAttribute("aria-busy", "true");
                 refs.candidate.innerHTML = emptyHtml(L.loading);
                 return;
             }
-            if (state.error) {
+            if (state.error && !showingSelection) {
                 refs.pager.hidden = true;
                 refs.candidate.setAttribute("aria-busy", "false");
                 refs.candidate.innerHTML = "<div class='oa-picker-error' role='alert'>"
@@ -942,20 +975,22 @@
             refs.pager.hidden = state.mode !== "list";
             if (state.mode === "list" && pager) { pager.show(); }
             else if (pager) { pager.hide(); }
-            var allowed = allowedIds(state.mode === "tree");
-            var html = state.mode === "tree" ? treeHtml(allowed, false) : listHtml(allowed, false);
+            var treeMode = state.mode === "tree";
+            var allowed = showingSelection ? selectedIds(treeMode) : allowedIds(treeMode);
+            var html = treeMode ? treeHtml(allowed, false) : listHtml(allowed, false);
+            if (showingSelection) {
+                html += detachedSelectionHtml();
+                refs.pager.hidden = true;
+            }
             refs.candidate.innerHTML = html || emptyHtml(state.selectedOnly ? L.emptySelected
                 : trim(state.keyword) ? L.emptySearch : L.empty);
         }
 
-        function renderSelected() {
-            if (!refs.selected) { return; }
-            refs.selectedCount.textContent = selection.size() + " 项";
-            if (!multiple || !state.split) { return; }
+        function selectedIds(withAncestors) {
             var allowed = {};
             selection.values().forEach(function (id) {
                 allowed[id] = true;
-                var item = row(id);
+                var item = withAncestors ? row(id) : null;
                 var parent = item ? item.parentId : "";
                 var guard = {};
                 while (parent && state.model.map[parent] && !guard[parent]) {
@@ -964,8 +999,20 @@
                     parent = state.model.map[parent].parentId;
                 }
             });
+            return allowed;
+        }
+
+        function detachedSelectionHtml() {
+            return selection.items().filter(function (item) { return !row(item.id); }).map(selectedTreeOption).join("");
+        }
+
+        function renderSelected() {
+            if (!refs.selected) { return; }
+            refs.selectedCount.textContent = selection.size() + " 项";
+            if (refs.selectedPanel.hidden) { return; }
             if (state.mode === "tree") {
-                refs.selected.innerHTML = treeHtml(allowed, true) || emptyHtml(L.emptySelected);
+                refs.selected.innerHTML = treeHtml(selectedIds(true), true) + detachedSelectionHtml()
+                    || emptyHtml(L.emptySelected);
             } else {
                 var items = selection.items();
                 refs.selected.innerHTML = items.length
@@ -984,9 +1031,10 @@
             }
             var listButton = modal.querySelector("[data-oa-picker-mode='list']");
             var treeButton = modal.querySelector("[data-oa-picker-mode='tree']");
+            if (options.tree === false) { listButton.parentNode.style.display = "none"; }
             listButton.classList.toggle("active", state.mode === "list");
             listButton.setAttribute("aria-pressed", state.mode === "list" ? "true" : "false");
-            treeButton.hidden = !state.model.hasHierarchy;
+            treeButton.hidden = !treeAvailable();
             treeButton.classList.toggle("active", state.mode === "tree");
             treeButton.setAttribute("aria-pressed", state.mode === "tree" ? "true" : "false");
             var selectedButton = modal.querySelector("[data-oa-picker-action='selected-only']");
@@ -999,8 +1047,7 @@
                 splitButton.classList.toggle("active", state.split);
                 splitButton.setAttribute("aria-pressed", state.split ? "true" : "false");
             }
-            refs.selectedPanel.hidden = !multiple || !state.split;
-            refs.splitter.hidden = !multiple || !state.split;
+            refs.selectedPanel.hidden = refs.splitter.hidden = !(multiple || singleSelectionViews) || !state.split;
             if (!refs.splitter.hidden) {
                 applySplitWidth(splitWidths[key] || defaultSplitWidth(), false);
             }
@@ -1116,6 +1163,7 @@
                 }
                 state.rows = normalizeRows(normalizeData(data), options);
                 state.model = buildModel(state.rows);
+                if (L.truncated) { setMessage(data && data.truncated ? L.truncated : ""); }
                 syncSelectionWithRows();
                 render();
             });
@@ -1135,6 +1183,7 @@
 
         function open() {
             state.destroyed = false;
+            lastPointerChoice = null;
             state.returnFocus = document ? document.activeElement : null;
             selection.set(options.initialSelected || options.selected || []);
             state.keyword = "";
