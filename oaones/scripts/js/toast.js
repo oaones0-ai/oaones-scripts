@@ -4,7 +4,7 @@
  * 组件约束（与 skill.md 一致）：
  *  1) 不准使用原生 alert 弹出框，只能使用本系统弹出框；
  *  2) 提示框支持四种模式：0 普通提示 / 1 警告 / 2 操作错误 / 3 系统错误；
- *  3) 支持设置显示时间，时间过后自动消失（duration <= 0 表示常驻，需手动关闭）。
+ *  3) 提示在视口顶部居中并纵向排列，默认显示 5000 毫秒（duration <= 0 表示常驻）。
  *
  * 页面接入方式：
  *   OaonesToast.show(msg, opt);                     // opt = { mode, duration, title }
@@ -23,13 +23,13 @@
     /** 模式：0 普通提示 1 警告 2 操作错误 3 系统错误 */
     var MODE = { INFO: 0, WARN: 1, ERROR: 2, SYSTEM: 3 };
     /** 各模式默认显示时间（毫秒）；0 表示不自动消失 */
-    var DEFAULT_DURATION = [3000, 5000, 8000, 0];
-    /** 各模式右侧文字标签，普通提示不显示标签 */
+    var DEFAULT_DURATION = [5000, 5000, 5000, 5000];
+    /** 各模式标题，普通提示无默认标题 */
     var MODE_LABEL = ["", "警告", "操作错误", "系统错误"];
-    /** 同屏最多保留的提示框数量 */
-    var MAX_KEEP = 6;
+    var MODE_ICON = ["i", "!", "×", "!"];
 
     var stackEl = null;
+    var stopTimers = new WeakMap();
     var seq = 0;
     var confirmCtx = null;
 
@@ -76,48 +76,59 @@
         var stack = ensureStack();
         if (!stack) { return null; }
 
+        var followLatest = stack.scrollHeight - stack.clientHeight - stack.scrollTop <= 1;
         var el = document.createElement("div");
         el.className = "toast toast-mode-" + mode;
         el.setAttribute("data-toast-id", String(++seq));
         el.setAttribute("role", mode >= MODE.ERROR ? "alert" : "status");
-        el.innerHTML = "<span class='toast-icon' aria-hidden='true'>!</span>"
-            + (MODE_LABEL[mode] ? "<span class='toast-label'>" + MODE_LABEL[mode] + "</span>" : "")
-            + "<span class='toast-text'></span>"
-            + "<button type='button' class='toast-close' title='关闭提示' aria-label='关闭提示'>×</button>";
-        el.querySelector(".toast-text").textContent = (o.title ? o.title + "\n" : "") + String(msg == null ? "" : msg);
+        var title = o.title || MODE_LABEL[mode];
+        el.innerHTML = "<span class='toast-icon' aria-hidden='true'>" + MODE_ICON[mode] + "</span>"
+            + "<div class='toast-body'>"
+            + (title ? "<span class='toast-title'></span>" : "")
+            + "<div class='toast-text'></div></div>"
+            + "<button type='button' class='toast-close' title='关闭提示' aria-label='关闭提示'></button>";
+        if (title) { el.querySelector(".toast-title").textContent = title; }
+        el.querySelector(".toast-text").textContent = String(msg == null ? "" : msg);
         stack.appendChild(el);
-
-        // 超出同屏上限时，移除最早的一条
-        var all = stack.querySelectorAll(".toast");
-        if (all.length > MAX_KEEP) { remove(all[0]); }
+        if (followLatest && stack.scrollHeight > stack.clientHeight) {
+            stack.scrollTop = Math.min(el.offsetTop, stack.scrollHeight - stack.clientHeight);
+        }
 
         var timer = 0;
         var remain = duration;
         var startAt = 0;
+        var hovered = false;
+        var closeButton = el.querySelector(".toast-close");
 
         function stopTimer() {
-            if (timer) { clearTimeout(timer); timer = 0; }
+            if (!timer) { return; }
+            clearTimeout(timer);
+            timer = 0;
+            remain -= now() - startAt;
         }
 
         function startTimer() {
-            stopTimer();
-            if (remain <= 0) { return; }
+            if (duration <= 0 || timer || hovered || document.activeElement === closeButton || !stopTimers.has(el)) { return; }
+            if (remain <= 0) { remove(el); return; }
             startAt = now();
             timer = setTimeout(function () { remove(el); }, remain);
         }
 
-        el.addEventListener("click", function (e) {
-            if (e.target && e.target.classList && e.target.classList.contains("toast-close")) {
-                remove(el);
+        closeButton.addEventListener("click", function () { remove(el); });
+        closeButton.addEventListener("focus", stopTimer);
+        closeButton.addEventListener("blur", startTimer);
+        // 仅在鼠标主动移到提示上时暂停，避免提示恰好出现在指针下方时一直不消失。
+        el.addEventListener("mousemove", function () {
+            if (!hovered) {
+                hovered = true;
+                stopTimer();
             }
         });
-        // 鼠标停留时暂停计时，移开后继续走剩余时间，避免关键信息读不完就消失
-        el.addEventListener("mouseenter", function () {
-            if (duration > 0) { remain -= (now() - startAt); stopTimer(); }
-        });
         el.addEventListener("mouseleave", function () {
-            if (duration > 0) { startTimer(); }
+            hovered = false;
+            startTimer();
         });
+        stopTimers.set(el, stopTimer);
         startTimer();
         return el;
     }
@@ -126,8 +137,12 @@
 
     /** 关闭指定提示框（带收起动画）。 */
     function remove(el) {
-        if (!el || !el.parentNode) { return; }
+        var stopTimer = stopTimers.get(el);
+        if (!stopTimer) { return; }
+        stopTimers.delete(el);
+        stopTimer();
         el.classList.add("toast-out");
+        el.querySelector(".toast-close").disabled = true;
         setTimeout(function () {
             if (el.parentNode) { el.parentNode.removeChild(el); }
         }, 180);

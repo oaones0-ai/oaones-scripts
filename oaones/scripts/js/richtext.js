@@ -53,6 +53,7 @@
 
     /** HTML 里有没有实际内容（空段落 / 换行 / &nbsp; 都算空） */
     function isEmptyHtml(html) {
+        if (/<img\b[^>]*\ssrc\s*=/i.test(html)) { return false; }
         return String(html || "")
             .replace(/&nbsp;/g, "").replace(/\u00a0/g, "")
             .replace(/<[^>]*>/g, "").trim().length === 0;
@@ -66,6 +67,7 @@
      * @param opts.placeholder 空内容时的提示文案
      * @param opts.basic       仅提供基本格式和列表，粘贴纯文本且禁止拖入内容（可选）
      * @param opts.toolbar     "standard" 显示 12 个常用工具，粘贴纯文本且禁止拖入内容（可选）
+     * @param opts.tools       追加工具按钮（可选），每项提供 label、title 和 onClick(button)
      * @param opts.onChange    内容变化回调（可选）
      */
     function init(opts) {
@@ -154,12 +156,14 @@
 
         function exec(cmd, value) {
             body.focus();
+            var applied = false;
             try {
-                document.execCommand(cmd, false, value === undefined ? null : value);
+                applied = document.execCommand(cmd, false, value === undefined ? null : value);
             } catch (e) {
                 toast("该浏览器不支持这个格式操作", 1);
             }
             sync();
+            return applied;
         }
 
         function toggleBlock(tag) {
@@ -307,6 +311,10 @@
             });
         }
 
+        (opts.tools || []).forEach(function (item) {
+            addButton("rt-btn", item.label, item.title, item.onClick);
+        });
+
         /* ---------------- 值同步 / 源码模式 ---------------- */
 
         function closeLinkRow() {
@@ -397,6 +405,10 @@
                     buttons[i].disabled = disabled;
                 }
                 syncToolbar();
+            },
+            /** 在当前选区插入调用页面生成的 HTML */
+            insertHtml: function (html) {
+                return !disabled && !sourceOn && exec("insertHTML", html);
             },
             /** 编辑区（页面需要做光标 / 高度处理时用） */
             body: body
